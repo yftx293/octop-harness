@@ -54,6 +54,12 @@ from deepagents.backends.protocol import (
 )
 from deepagents.backends.sandbox import BaseSandbox
 
+from octop_harness.backends.utils import (
+    SANDBOX_READ_CHUNK_BYTES,
+    sandbox_read_bytes_range,
+    sandbox_read_text_bounded,
+    sandbox_stat_file,
+)
 from octop_harness.runtime_env import load_dotenv_path, parse_env_text, resolve_docker_execute_env
 
 logger = logging.getLogger(__name__)
@@ -100,6 +106,71 @@ def _import_docker() -> Any:
     except ImportError as exc:
         raise ImportError(_MISSING_DOCKER) from exc
     return docker
+
+
+def normalize_docker_host(raw: str | None) -> str:
+    """Return a Docker API URL, or ``""`` for the local daemon / ``DOCKER_HOST``."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if "://" in text:
+        return text
+    return f"tcp://{text}"
+
+
+def _tls_config(
+    docker_mod: Any,
+    *,
+    tls_cert_path: str | None,
+    tls_verify: bool | None,
+) -> Any | None:
+    cert_dir = str(tls_cert_path or "").strip()
+    verify = bool(tls_verify) if tls_verify is not None else bool(cert_dir)
+    if not cert_dir and not verify:
+        return None
+    kwargs: dict[str, Any] = {"verify": verify}
+    if cert_dir:
+        root = Path(cert_dir).expanduser()
+        ca = root / "ca.pem"
+        cert = root / "cert.pem"
+        key = root / "key.pem"
+        if ca.is_file():
+            kwargs["ca_cert"] = str(ca)
+        if cert.is_file() and key.is_file():
+            kwargs["client_cert"] = (str(cert), str(key))
+    return docker_mod.tls.TLSConfig(**kwargs)
+
+
+def connect_docker_client(
+    *,
+    client: Any | None = None,
+    base_url: str | None = None,
+    docker_host: str | None = None,
+    tls_cert_path: str | None = None,
+    tls_verify: bool | None = None,
+) -> Any:
+    """Return a Docker SDK client for the local daemon or a remote API host."""
+    if client is not None:
+        return client
+    docker_mod = _import_docker()
+    host = normalize_docker_host(base_url or docker_host)
+    if not host:
+        return docker_mod.from_env()
+    kwargs: dict[str, Any] = {"base_url": host}
+    tls = _tls_config(docker_mod, tls_cert_path=tls_cert_path, tls_verify=tls_verify)
+    if tls is not None:
+        kwargs["tls"] = tls
+    return docker_mod.DockerClient(**kwargs)
+
+
+def _is_name_conflict(exc: BaseException) -> bool:
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status == 409:
+        return True
+    msg = str(exc).lower()
+    return "already in use" in msg or "is already in use by container" in msg
 
 
 def _is_credstore_error(exc: BaseException) -> bool:
@@ -302,7 +373,7 @@ class DockerSandbox(BaseSandbox):
         workspace_dir: str | Path | None = None,
         workspace_path: str | None = None,
         image: str = _DEFAULT_IMAGE,
-        allow_network: bool = False,
+        allow_network: bool = True,
         memory: str | None = "512m",
         cpus: float | None = 1.0,
         pids_limit: int | None = 256,
@@ -314,6 +385,10 @@ class DockerSandbox(BaseSandbox):
         environment: dict[str, str] | None = None,
         environment_file: str | Path | None = None,
         client: Any | None = None,
+        base_url: str | None = None,
+        docker_host: str | None = None,
+        tls_cert_path: str | None = None,
+        tls_verify: bool | None = None,
         agent_id: str | None = None,
         container_name: str | None = None,
         sandbox_scope: str = "agent",
@@ -326,7 +401,13 @@ class DockerSandbox(BaseSandbox):
     ) -> None:
         docker = _import_docker()
         self._docker = docker
-        self._client = client if client is not None else docker.from_env()
+        self._client = connect_docker_client(
+            client=client,
+            base_url=base_url,
+            docker_host=docker_host,
+            tls_cert_path=tls_cert_path,
+            tls_verify=tls_verify,
+        )
 
         # Host workspace_dir: runtime persistence only. Same path string is used
         # in-container as the agent workspace root unless workspace_path is set.
@@ -421,7 +502,17 @@ class DockerSandbox(BaseSandbox):
                     orphan,
                 )
         self._reused = False
-        return self._create_container()
+        try:
+            return self._create_container()
+        except Exception as exc:
+            if not name or not _is_name_conflict(exc):
+                raise
+            existing = self._get_named_container(name)
+            if existing is None or not self._ensure_running(existing):
+                raise
+            logger.info("DockerSandbox reused %s after a concurrent create", name)
+            self._reused = True
+            return existing
 
     def _get_named_container(self, name: str) -> Any | None:
         try:
@@ -835,6 +926,41 @@ class DockerSandbox(BaseSandbox):
             replace_all,
         )
 
+    def _safe_read_chunk_bytes(self) -> int:
+        return max(4096, min(SANDBOX_READ_CHUNK_BYTES, (self._max_output_bytes - 1024) * 3 // 4))
+
+    def stat_file(self, path: str) -> dict[str, Any] | None:
+        """Probe exact byte size, directory flag, and mtime inside the container."""
+        return sandbox_stat_file(self, self._map_path(path))
+
+    async def astat_file(self, path: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self.stat_file, path)
+
+    def read_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        """Read at most *max_bytes* bytes starting at *offset* from a container file."""
+        return sandbox_read_bytes_range(
+            self,
+            self._map_path(path),
+            offset=offset,
+            max_bytes=max_bytes,
+            chunk_bytes=self._safe_read_chunk_bytes(),
+        )
+
+    async def aread_bytes_range(self, path: str, *, offset: int = 0, max_bytes: int) -> bytes | None:
+        return await asyncio.to_thread(lambda: self.read_bytes_range(path, offset=offset, max_bytes=max_bytes))
+
+    def read_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        """Read up to *limit* UTF-8 characters from a container file without full-file loads."""
+        return sandbox_read_text_bounded(
+            self,
+            self._map_path(path),
+            limit=limit,
+            chunk_bytes=self._safe_read_chunk_bytes(),
+        )
+
+    async def aread_text_bounded(self, path: str, *, limit: int = 10_000_000) -> str | None:
+        return await asyncio.to_thread(lambda: self.read_text_bounded(path, limit=limit))
+
     def mkdir_path(self, path: str) -> None:
         mapped = self._map_path(path)
         result = self.execute(f"mkdir -p {shlex.quote(mapped)}")
@@ -1011,7 +1137,9 @@ class DockerSandbox(BaseSandbox):
 __all__ = [
     "DockerSandbox",
     "SandboxScope",
+    "connect_docker_client",
     "ensure_docker_image",
+    "normalize_docker_host",
     "resolve_container_name",
     "resolve_sandbox_name",
 ]

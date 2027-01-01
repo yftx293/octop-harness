@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, NonCallableMagicMock, patch
 
 import pytest
 from langchain_core.language_models.fake_chat_models import FakeListChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from octop_harness.backends import resolve_backend
 from octop_harness.compaction import (
@@ -620,7 +620,7 @@ async def test_force_compact_event_matches_auto_compaction_fields(tmp_path) -> N
 
     assert result.ok is True
     event = graph.aupdate_state.await_args.args[1]["_summarization_event"]
-    assert event["cutoff_index"] == len(messages) - FORCE_KEEP_MESSAGES
+    assert event["cutoff_index"] == 14  # last user turn of an 8-turn thread
     assert event["cutoff_message_id"] == messages[event["cutoff_index"]].id
     assert event["created_at_index"] == len(messages)
 
@@ -651,8 +651,104 @@ async def test_force_compact_drops_reasoning_from_kept_messages(tmp_path) -> Non
     effective = reader._apply_event_to_messages(messages, event)
 
     assert effective[0] is event["summary_message"]
-    assert len(effective) == 1 + FORCE_KEEP_MESSAGES
+    assert len(effective) == 3  # summary + the last user turn (human, assistant)
     assert _reasoning_blocks(messages) == 8  # the stored history is untouched
     assert _reasoning_blocks(effective[1:]) == 0
     # Dropping reasoning keeps the visible answer.
     assert all(any(b.get("type") == "text" for b in m.content) for m in effective[1:] if isinstance(m.content, list))
+
+
+@pytest.mark.asyncio
+async def test_force_compact_keeps_last_turn_and_shortens_tool_results(tmp_path) -> None:
+    long = "tool-output " * 400
+    messages = [
+        HumanMessage(id="h0", content="first"),
+        AIMessage(id="a0", content="reply"),
+        HumanMessage(id="h1", content="second"),
+        AIMessage(
+            id="a1",
+            content="later",
+            tool_calls=[{"id": "c2", "name": "read", "args": {}}],
+        ),
+        ToolMessage(id="t2", content=long, tool_call_id="c2", name="read"),
+    ]
+    graph = MagicMock()
+    graph.aget_state = AsyncMock(return_value=SimpleNamespace(values={"messages": messages}))
+    graph.aupdate_state = AsyncMock()
+
+    result = await force_compact_thread(
+        graph=graph,
+        backend=_workspace_backend(tmp_path),
+        model=_summary_model("SUMMARY"),
+        thread_id="thr_tools",
+    )
+
+    assert result.ok is True
+    assert result.preserved_count == 3
+    event = graph.aupdate_state.await_args.args[1]["_summarization_event"]
+    assert event["cutoff_index"] == 2
+    update = graph.aupdate_state.await_args.args[1]
+    assert update["messages"][0].content.startswith("[compact] Tool result shortened")
+    hist = tmp_path / ".octop" / "conversation_history"
+    saved = next(hist.glob("*.md")).read_text(encoding="utf-8")
+    assert "tool-output" in saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_succeeds", [True, False])
+async def test_fallback_summary_reports_producing_model_and_offloads_once(tmp_path, fallback_succeeds):
+    from deepagents.middleware.summarization import SummarizationMiddleware
+
+    primary = _summary_model("unused")
+    backup = _summary_model("summary written by backup")
+    graph = MagicMock()
+    graph.aget_state = AsyncMock(return_value=SimpleNamespace(values={"messages": _long_thread(8)}))
+    graph.aupdate_state = AsyncMock()
+    graph_mw = SummarizationMiddleware(
+        model=primary,
+        backend=_workspace_backend(tmp_path),
+        trigger=("messages", 99),
+        keep=("messages", 2),
+        trim_tokens_to_summarize=1234,
+    )
+    calls = []
+    original = SummarizationMiddleware._acreate_summary
+    archives = []
+    offload = SummarizationMiddleware._aoffload_to_backend
+
+    async def summarize(mw, messages):
+        assert mw._lc_helper.trim_tokens_to_summarize == 1234
+        calls.append(mw._lc_helper.model)
+        if mw._lc_helper.model is primary or not fallback_succeeds:
+            exc = RuntimeError("insufficient balance")
+            exc.status_code = 402
+            raise exc
+        return await original(mw, messages)
+
+    async def archive(mw, *args):
+        archives.append(args[-1])
+        return await offload(mw, *args)
+
+    with (
+        patch.object(SummarizationMiddleware, "_acreate_summary", summarize),
+        patch.object(SummarizationMiddleware, "_aoffload_to_backend", archive),
+    ):
+        result = await force_compact_thread(
+            graph=graph,
+            backend=_workspace_backend(tmp_path),
+            model=primary,
+            model_ref="provider/primary",
+            fallback=("provider/backup", lambda: backup),
+            summarization_middleware=graph_mw,
+            thread_id="thread",
+        )
+    assert calls == [primary, backup]
+    assert len(archives) == 1
+    assert result.ok == fallback_succeeds
+    assert result.model_ref == ("provider/backup" if fallback_succeeds else None)
+    assert [failure.reason for failure in result.model_failures] == ["http_402"] * (1 if fallback_succeeds else 2)
+    assert result.model_failures[0].model_ref == "provider/primary"
+    assert graph.aupdate_state.await_count == int(fallback_succeeds)
+    if fallback_succeeds:
+        event = graph.aupdate_state.await_args.args[1]["_summarization_event"]
+        assert "summary written by backup" in str(event["summary_message"].content)

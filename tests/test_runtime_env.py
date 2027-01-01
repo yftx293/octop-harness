@@ -116,12 +116,10 @@ def test_merge_host_stdio_env_is_subset_not_full_host(monkeypatch: object) -> No
 def test_load_dotenv_path_skips_undecodable_file(tmp_path: Path) -> None:
     readable = tmp_path / "readable"
     readable.mkdir()
-    (readable / ".env").write_text("API_KEY=plain\n", encoding="utf-8")
-    assert load_dotenv_path(readable / ".env") == {"API_KEY": "plain"}
+    (readable / ".env").write_text("EXAMPLE=plain\n", encoding="utf-8")
+    assert load_dotenv_path(readable / ".env") == {"EXAMPLE": "plain"}
 
-    # A `.env` that is not valid UTF-8 (e.g. written as GBK by zh-CN Windows editors)
-    # raises UnicodeDecodeError, which is a ValueError, not the OSError the guard caught.
     undecodable = tmp_path / "undecodable"
     undecodable.mkdir()
-    (undecodable / ".env").write_bytes("API_KEY=你好\n".encode("gbk"))
+    (undecodable / ".env").write_bytes("EXAMPLE=你好\n".encode("gbk"))
     assert load_dotenv_path(undecodable / ".env") == {}

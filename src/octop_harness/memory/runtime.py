@@ -9,19 +9,23 @@ know how ``Memory`` / ``MemoryService`` are assembled.
 from __future__ import annotations
 
 import contextlib
+import importlib
+import inspect
+import json
 import logging
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from deepagents._messages_reducer import _messages_delta_reducer
 from langgraph.channels.delta import DeltaChannel
+from langgraph.graph.message import _messages_delta_reducer
 from octop_memory import Memory, MemoryService
 
 from octop_harness.builtin.tools.memory_tools import build_memory_tools
 from octop_harness.memory.llm_client import HarnessAgentLLMClient
 from octop_harness.memory.store import (
     MemoryIdentity,
+    _embedding_key,
     close_memory_resources,
     memory_identity,
     resolve_backend_config,
@@ -36,17 +40,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Match the reducer used by DeepAgentState. DeltaChannel creates a fresh
-# instance on restore, so graph rebuilds and the maintenance timer can share it.
 _CHECKPOINT_MESSAGES_CHANNEL = DeltaChannel(lambda state, writes: _messages_delta_reducer(state, list(writes)), list)
 
 
 class MemoryRuntime:
     """Per-agent memory wiring: tools, middleware, aux LLM.
 
-    The ``Memory`` backend + checkpointer pool is process-shared for a given
-    namespace + DSN/path (see ``octop_harness.memory.store``). Rebuilds swap
-    this runtime and the graph; they do not open a second store.
+    Runtimes share the ``Memory`` backend and checkpointer pool when the
+    namespace, backend location and local embedding settings match. Rebuilding
+    the graph with the same settings keeps the existing store open.
     """
 
     def __init__(
@@ -72,12 +74,13 @@ class MemoryRuntime:
         self._live_middlewares: set[MemoryMiddleware] = set()
 
         if config.memory_enabled:
+            extraction_config = _extraction_service_config(config)
             self._memory = self._build_memory()
             self._llm_client = self._build_llm_client() if config.memory_aux_model_enabled else None
             self._service = MemoryService(
                 self._memory,
                 llm=self._llm_client,
-                config=_extraction_service_config(config),
+                config=extraction_config,
                 host="octop-harness",
                 manual_documents_provider=(
                     lambda: {
@@ -227,7 +230,8 @@ class MemoryRuntime:
 
         This is idempotent and does not wait for background work. The shared
         backend + checkpointer claim stays alive until all current and retired
-        middleware workers finish, then closes when the last runtime lets go.
+        middleware workers finish. Only then detach this service's review
+        scheduler and release this runtime's claim on the shared memory.
         """
         with self._lifecycle_lock:
             if self._closed:
@@ -235,7 +239,7 @@ class MemoryRuntime:
             self._closed = True
             middlewares = list(self._live_middlewares)
             self._live_middlewares.clear()
-            key, memory = self._memory_key, self._memory
+            key, memory, service = self._memory_key, self._memory, self._service
             self._memory_key = None
             self._memory = None
             self._service = None
@@ -262,7 +266,17 @@ class MemoryRuntime:
                 remaining -= 1
                 last = remaining == 0
             if last:
-                release_memory()
+                # The bound method keeps the middleware, service and local models
+                # in a cycle. Each runtime owns its service even when Memory is shared.
+                try:
+                    setter = getattr(service, "set_manual_review_scheduler", None)
+                    if setter is not None:
+                        setter(None)
+                except Exception as exc:
+                    # Do not forward service error details to the middleware's callback logger.
+                    logger.warning("Error detaching memory review scheduler (%s)", type(exc).__name__)
+                finally:
+                    release_memory()
 
         for middleware in middlewares:
             middleware.shutdown(on_idle=on_idle)
@@ -272,7 +286,7 @@ class MemoryRuntime:
             self.close()
 
     def _build_memory(self) -> Memory:
-        """Acquire the backing ``Memory``, sharing one per namespace + location.
+        """Acquire ``Memory`` by namespace, backend location and embedding settings.
 
         ``memory_backend`` may be a backend-type string, a dict spec
         (``{"type": "...", **kwargs}``), or a pre-built ``MemoryBackend``.
@@ -281,27 +295,34 @@ class MemoryRuntime:
         """
         identity = memory_identity(self._config, self._workspace_path)
         if identity is None:
-            return self._construct_memory()
+            return self._construct_memory(_embedding_key(self._config))
+        # A failed constructor owns no claim. Its finalizer must not release
+        # another runtime that subsequently acquired the same key.
+        memory = shared_memory_store().acquire(identity, lambda: self._construct_memory(identity.embedding))
         self._memory_key = identity
-        return shared_memory_store().acquire(identity, self._construct_memory)
+        return memory
 
-    def _construct_memory(self) -> Memory:
+    def _construct_memory(self, frozen: str | None) -> Memory:
         cfg = self._config
         spec = cfg.memory_backend
         namespace = cfg.memory_namespace or cfg.name
+        options: dict[str, Any] = {}
+        if frozen is not None:
+            options["embedding_config"] = _checked_embedding_config(frozen)
 
         if isinstance(spec, str):
             return Memory(
                 namespace=namespace,
                 backend=spec,
                 backend_config=self._memory_backend_config(spec, cfg.memory_backend_config),
+                **options,
             )
         if isinstance(spec, dict):
             backend_type = spec.get("type", "sqlite")
             backend_config = {str(k): v for k, v in spec.items() if k != "type"}
             resolved_config = self._memory_backend_config(str(backend_type), backend_config)
-            return Memory(namespace=namespace, backend=backend_type, backend_config=resolved_config)
-        return Memory(namespace=namespace, backend=spec)
+            return Memory(namespace=namespace, backend=backend_type, backend_config=resolved_config, **options)
+        return Memory(namespace=namespace, backend=spec, **options)
 
     def _memory_backend_config(
         self,
@@ -331,6 +352,7 @@ class MemoryRuntime:
                 thinking=cfg.memory_aux_thinking,
                 max_retries=cfg.memory_aux_max_retries,
                 retry_backoff_s=cfg.memory_aux_retry_backoff_s,
+                on_aux_usage=cfg.on_aux_usage,
             )
         except (ValueError, TypeError):  # pragma: no cover - defensive
             logger.warning(
@@ -340,16 +362,65 @@ class MemoryRuntime:
             return None
 
 
+def _constructor_options(factory: Any) -> set[str]:
+    try:
+        return set(inspect.signature(factory).parameters)
+    except (TypeError, ValueError):
+        return set()
+
+
+def _checked_embedding_config(frozen: str) -> dict[str, Any]:
+    """Reject ignored settings before opening a database, model or projection."""
+    config: dict[str, Any] = json.loads(frozen)
+    try:
+        onnx = importlib.import_module("octop_memory.storage.vector.onnx")
+    except ImportError:
+        onnx = None
+    encoder = getattr(onnx, "OnnxEmbeddingProvider", None)
+    missing = []
+    if not callable(encoder):
+        # Pre-ONNX releases ignore provider and default to a network service.
+        missing.append("ONNX")
+    contextual = config.get("contextual_query", False) is not False
+    rerank = config.get("reranker") is not None
+    if contextual or rerank:
+        try:
+            managed = importlib.import_module("octop_memory.storage.vector.managed")
+        except ImportError:
+            managed = None
+        supported = _constructor_options(getattr(managed, "ManagedEmbedding", None))
+        if contextual and "contextual_query" not in supported:
+            missing.append("contextual_query")
+        if rerank and ("reranker" not in supported or not callable(getattr(onnx, "OnnxReranker", None))):
+            missing.append("reranker")
+    # Earlier local encoders always mean-pool, even when given a CLS setting.
+    if config.get("pooling", "mean") != "mean" and "pooling" not in _constructor_options(encoder):
+        missing.append("pooling")
+    if missing:
+        raise RuntimeError("Local ONNX embeddings require octop-memory support for " + ", ".join(missing))
+    return config
+
+
 def _extraction_service_config(config: HarnessAgentConfig) -> dict[str, Any] | None:
-    """Budget passed into octop-memory's extractor.
+    """Extraction policy forwarded into octop-memory's ``extraction`` config.
 
     ``CandidateExtractor`` always sends its own ``max_tokens`` (default
-    2048). A harness-side fallback on the chat client never overrides that,
-    so the host budget has to land in ``extraction.max_tokens``.
+    2048), so the host budget has to land in ``extraction.max_tokens``.
+    Optional retention guidance lands in ``extraction.keep_rules`` and
+    ``extraction.skip_rules``.
     """
-    if config.memory_extract_max_tokens is None:
-        return None
-    return {"extraction": {"max_tokens": config.memory_extract_max_tokens}}
+    if (config.memory_extract_keep_rules or config.memory_extract_skip_rules) and not getattr(
+        MemoryService, "supports_extraction_rules", False
+    ):
+        raise ValueError("Configured memory extraction rules require an octop-memory build with retention rule support")
+    extraction: dict[str, Any] = {}
+    if config.memory_extract_max_tokens is not None:
+        extraction["max_tokens"] = config.memory_extract_max_tokens
+    if config.memory_extract_keep_rules is not None:
+        extraction["keep_rules"] = config.memory_extract_keep_rules
+    if config.memory_extract_skip_rules is not None:
+        extraction["skip_rules"] = config.memory_extract_skip_rules
+    return {"extraction": extraction} if extraction else None
 
 
 __all__ = ["MemoryRuntime"]
