@@ -930,7 +930,7 @@ class HarnessAgent:
         return prepared
 
     async def adelete_thread(self, thread_id: str) -> bool:
-        """Delete all checkpoint data for *thread_id* from the underlying checkpointer.
+        """Delete checkpoint data for *thread_id* and close its live ACP sessions.
 
         This removes the conversation's actual state (messages, tool
         results, everything the graph persisted) — not just whatever
@@ -938,7 +938,9 @@ class HarnessAgent:
         alongside it. Hosts that track their own thread metadata should
         call this *before* deleting their own row, so a failure here
         still leaves the thread visible/retryable instead of losing the
-        only handle to data that didn't actually get deleted.
+        only handle to data that didn't actually get deleted. After checkpoint
+        deletion succeeds (or if no checkpointer is configured), release any
+        outbound ACP runner processes retained for this thread.
 
         Returns
         -------
@@ -965,15 +967,19 @@ class HarnessAgent:
                 "adelete_thread: checkpointer unavailable; no checkpoint data to delete for thread %r",
                 thread_id,
             )
-            return False
-        async with self.checkpoint_activity(thread_id):
-            if hasattr(cp, "adelete_thread"):
-                await cp.adelete_thread(thread_id)
-            elif hasattr(cp, "delete_thread"):
-                await asyncio.to_thread(cp.delete_thread, thread_id)
-            else:
-                raise NotImplementedError(f"checkpointer {type(cp).__name__!r} does not support thread deletion")
-        return True
+        else:
+            async with self.checkpoint_activity(thread_id):
+                if hasattr(cp, "adelete_thread"):
+                    await cp.adelete_thread(thread_id)
+                elif hasattr(cp, "delete_thread"):
+                    await asyncio.to_thread(cp.delete_thread, thread_id)
+                else:
+                    raise NotImplementedError(f"checkpointer {type(cp).__name__!r} does not support thread deletion")
+
+        service = getattr(self, "_acp_service", None)
+        if service is not None:
+            await service.close_thread_sessions(thread_id=thread_id)
+        return bool(cp)
 
     async def aget_context_usage(
         self,

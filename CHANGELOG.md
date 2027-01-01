@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 删除会话线程时释放其出站 ACP runner 子进程，不影响其他线程（TencentCloud/Octop#3850）。
+
 ## [1.0.20] - 2026-12-31
 
 ### 新增

@@ -298,6 +298,8 @@ custom adapter without adding arbitrary protocol or authentication fields to dec
   selects the ``ask_agent`` surface (``sync`` / ``async`` / ``both``);
   request-scoped overrides may tighten it but cannot add background dispatch.
 - **ACP** stdio server so external IDE / terminal AIs can invoke your agent.
+  When a host deletes a conversation, `HarnessAgent.adelete_thread(thread_id)`
+  also closes that thread's live outbound runners via `ACPService.close_thread_sessions(thread_id=...)`.
 
 #### Safety
 - `SecurityPolicy` with tool guardrails, filesystem permissions (`FilesystemPermission`), and PII redaction middleware.
